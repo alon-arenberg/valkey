@@ -1407,6 +1407,8 @@ static int TLSHandleAcceptResult(tls_connection *conn, int call_handler_on_error
     serverAssert(conn->c.state == CONN_STATE_ACCEPTING);
     if (conn->flags & TLS_CONN_FLAG_ACCEPT_SUCCESS) {
         conn->c.state = CONN_STATE_CONNECTED;
+        /* Feeds the handshake rate estimate used to size the accept queue. */
+        server.tls_handshakes_completed++;
     } else if (conn->flags & TLS_CONN_FLAG_ACCEPT_ERROR) {
         conn->c.state = CONN_STATE_ERROR;
         if (!call_handler_on_error) return C_ERR;

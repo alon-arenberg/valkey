@@ -1950,6 +1950,18 @@ struct valkeyServer {
     int port;                              /* TCP listening port */
     int tls_port;                          /* TLS listening port */
     int tcp_backlog;                       /* TCP listen() backlog */
+    /* Adaptive sizing of the TLS listener's kernel accept queue. A connection
+     * waits queue_depth/handshake_rate seconds in that queue, and one that
+     * waited longer than its client's deadline is dead by the time it is
+     * accepted, so a queue deeper than the server can drain in time converts
+     * offered load into wasted handshakes. */
+    long long tls_accept_queue_delay;    /* Target max queue wait, ms. 0 disables sizing. */
+    long long tls_handshakes_completed;  /* Inbound handshakes completed, for the rate estimate. */
+    long long tls_accept_rate_mark;      /* tls_handshakes_completed at the last sample. */
+    monotime tls_accept_rate_sampled_at; /* When that sample was taken. */
+    double tls_accept_capacity;          /* Estimated sustainable handshakes/sec. */
+    long long tls_accept_backlog_target; /* Backlog last applied, 0 if never. */
+    long long tls_accept_backlog_changes; /* Times the backlog was resized. */
     int mptcp;                             /* Use Multipath TCP */
     char *bindaddr[CONFIG_BINDADDR_MAX];   /* Addresses we should bind to */
     int bindaddr_count;                    /* Number of addresses in server.bindaddr[] */

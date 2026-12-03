@@ -82,6 +82,10 @@
 #include <sys/utsname.h>
 #include <locale.h>
 #include <sys/socket.h>
+#include <netinet/tcp.h>
+
+static void tlsAdaptAcceptBacklog(void);
+static int getTlsAcceptQueueInfo(long long *len, long long *max);
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -1825,6 +1829,11 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
     }
 #endif
 
+    /* Keep the TLS accept queue no deeper than the server can drain within the
+     * configured budget. Cheap: a getsockopt and some arithmetic, and a no-op
+     * unless connections are actually queueing. */
+    tlsAdaptAcceptBacklog();
+
     if (moduleCount()) {
         run_with_period(100) modulesCron();
     }
@@ -2869,6 +2878,114 @@ int createSocketAcceptHandler(connListener *sfd, aeFileProc *accept_handler) {
         }
     }
     return C_OK;
+}
+
+/* Read the TLS listener's kernel accept queue occupancy.
+ *
+ * Linux reports it on a listening socket through TCP_INFO, reusing two fields
+ * that mean nothing in that state: tcpi_unacked is the current queue length and
+ * tcpi_sacked the configured maximum. Reading them shows the queue filling
+ * without accept()ing from it. Writes -1 to both and returns C_ERR where the
+ * platform does not provide it or TLS is not listening; with several addresses
+ * bound, reports the listener closest to overflowing. */
+static int getTlsAcceptQueueInfo(long long *len, long long *max) {
+    *len = *max = -1;
+#if defined(__linux__) && defined(TCP_INFO)
+    connListener *listener = &server.listeners[CONN_TYPE_TLS];
+    double worst = -1.0;
+    for (int i = 0; i < listener->count; i++) {
+        struct tcp_info info;
+        socklen_t optlen = sizeof(info);
+        if (getsockopt(listener->fd[i], IPPROTO_TCP, TCP_INFO, &info, &optlen) != 0) continue;
+        long long l = (long long)info.tcpi_unacked, m = (long long)info.tcpi_sacked;
+        double ratio = m > 0 ? (double)l / (double)m : (double)l;
+        if (ratio > worst) {
+            worst = ratio;
+            *len = l;
+            *max = m;
+        }
+    }
+    return *len < 0 ? C_ERR : C_OK;
+#else
+    return C_ERR;
+#endif
+}
+
+/* Size the TLS listener's accept queue to what the server can actually drain in
+ * time, instead of leaving it at whatever tcp-backlog says.
+ *
+ * A connection waits queue_depth/handshake_rate seconds before it is accepted.
+ * With the usual backlog of 511 and a few hundred handshakes a second that is
+ * most of a second, far longer than the deadline a client allows, so during a
+ * connection storm every connection reaching the front has already been
+ * abandoned and the handshake done for it is wasted. The queue is not absorbing
+ * the burst, it is manufacturing stale work.
+ *
+ * Only the kernel can refuse an arrival, so the lever is the backlog itself:
+ * re-calling listen() changes it on a listening socket, and a shorter queue
+ * makes the kernel drop excess SYNs, which clients retry after a backoff rather
+ * than being seated and served too late.
+ *
+ * Three things keep this from misfiring:
+ *
+ *   The estimate tracks capacity, not current throughput. A decayed peak is
+ *   used, so a quiet period does not shrink the queue and leave the next burst
+ *   with nowhere to wait.
+ *
+ *   Nothing is resized unless connections are actually queueing. With an empty
+ *   queue there is no wait to control, and the operator's tcp-backlog stands.
+ *
+ *   The result is clamped to tcp-backlog and to a floor, so this only ever
+ *   tightens what the operator configured, and always leaves room for a small
+ *   burst. */
+#define TLS_ACCEPT_BACKLOG_FLOOR 16
+static void tlsAdaptAcceptBacklog(void) {
+    if (server.tls_accept_queue_delay <= 0) return;
+    connListener *listener = &server.listeners[CONN_TYPE_TLS];
+    if (listener->count == 0) return;
+
+    /* Completion rate since the previous sample. */
+    uint64_t since_us = server.tls_accept_rate_sampled_at ? elapsedUs(server.tls_accept_rate_sampled_at) : 0;
+    if (since_us >= 100000) { /* Ignore samples too short to be meaningful. */
+        long long done = server.tls_handshakes_completed - server.tls_accept_rate_mark;
+        double rate = (double)done * 1000000.0 / (double)since_us;
+        /* Capacity is the best rate seen recently, not the current one: the
+         * current rate is low whenever load is low, and sizing the queue from
+         * that would punish the next burst. The decay lets a genuine drop in
+         * capacity, such as a move to more expensive handshakes, be followed. */
+        server.tls_accept_capacity = rate > server.tls_accept_capacity ? rate : server.tls_accept_capacity * 0.98;
+        server.tls_accept_rate_mark = server.tls_handshakes_completed;
+        elapsedStart(&server.tls_accept_rate_sampled_at);
+    } else if (!server.tls_accept_rate_sampled_at) {
+        server.tls_accept_rate_mark = server.tls_handshakes_completed;
+        elapsedStart(&server.tls_accept_rate_sampled_at);
+        return;
+    }
+
+    if (server.tls_accept_capacity <= 0.0) return;
+
+    long long qlen, qmax;
+    if (getTlsAcceptQueueInfo(&qlen, &qmax) != C_OK) return;
+    /* No queue, no waiting to control. */
+    if (qlen <= 0) return;
+
+    long long target = (long long)(server.tls_accept_capacity * (double)server.tls_accept_queue_delay / 1000.0);
+    if (target < TLS_ACCEPT_BACKLOG_FLOOR) target = TLS_ACCEPT_BACKLOG_FLOOR;
+    if (target > server.tcp_backlog) target = server.tcp_backlog;
+    if (qmax > 0 && llabs(target - qmax) * 4 < qmax) return; /* Close enough; avoid churn. */
+
+    for (int i = 0; i < listener->count; i++) {
+        if (listen(listener->fd[i], (int)target) != 0) {
+            serverLog(LL_WARNING, "Failed to resize the TLS accept queue to %lld: %s", target, strerror(errno));
+            return;
+        }
+    }
+    if (target != server.tls_accept_backlog_target) {
+        serverLog(LL_VERBOSE, "TLS accept queue resized to %lld (capacity %.0f handshakes/s, budget %lldms)", target,
+                  server.tls_accept_capacity, server.tls_accept_queue_delay);
+        server.tls_accept_backlog_changes++;
+    }
+    server.tls_accept_backlog_target = target;
 }
 
 /* Initialize a set of file descriptors to listen to the specified 'port'
@@ -6637,6 +6754,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
             tls_ca_seconds_remaining = server.tls_ca_cert_expire_time - (long long)server.unixtime;
             if (tls_ca_seconds_remaining < 0) tls_ca_seconds_remaining = 0;
         }
+        long long tls_accept_queue_len, tls_accept_queue_max;
+        getTlsAcceptQueueInfo(&tls_accept_queue_len, &tls_accept_queue_max);
         info = sdscatprintf(
             info,
             "# TLS\r\n" FMTARGS(
@@ -6647,7 +6766,13 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                 "tls_client_cert_serial:%s\r\n", server.tls_client_cert_serial ? server.tls_client_cert_serial : "none",
                 "tls_client_cert_expires_in_seconds:%lld\r\n", tls_client_seconds_remaining,
                 "tls_ca_cert_serial:%s\r\n", server.tls_ca_cert_serial ? server.tls_ca_cert_serial : "none",
-                "tls_ca_cert_expires_in_seconds:%lld\r\n", tls_ca_seconds_remaining));
+                "tls_ca_cert_expires_in_seconds:%lld\r\n", tls_ca_seconds_remaining,
+                "tls_handshakes_completed:%lld\r\n", server.tls_handshakes_completed,
+                "tls_accept_queue_len:%lld\r\n", tls_accept_queue_len,
+                "tls_accept_queue_max:%lld\r\n", tls_accept_queue_max,
+                "tls_accept_capacity:%lld\r\n", (long long)server.tls_accept_capacity,
+                "tls_accept_backlog_target:%lld\r\n", server.tls_accept_backlog_target,
+                "tls_accept_backlog_changes:%lld\r\n", server.tls_accept_backlog_changes));
     }
 
     /* Clients */
